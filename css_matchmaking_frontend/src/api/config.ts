@@ -7,4 +7,4 @@ const envApiUrl = import.meta.env.VITE_API_URL;
 export const API_BASE_URL: string =
   envApiUrl !== undefined && envApiUrl !== ''
     ? envApiUrl
-    : 'http://localhost:8000';
+    : 'http://100.90.164.67:8000';

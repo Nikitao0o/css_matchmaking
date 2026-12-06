@@ -7,12 +7,12 @@ export default defineConfig({
   plugins: [react()],
   server: {
     proxy: {
-      '/api': 'http://localhost:8000',
-      '/profile': 'http://localhost:8000',
-      '/rooms': 'http://localhost:8000',
-      '/dev': 'http://localhost:8000',
+      '/api': 'http://100.90.164.67:8000',
+      '/profile': 'http://100.90.164.67:8000',
+      '/rooms': 'http://100.90.164.67:8000',
+      '/dev': 'http://100.90.164.67:8000',
       '/ws': {
-        target: 'ws://localhost:8000',
+        target: 'ws://100.90.164.67:8000',
         ws: true,
       },
     },
