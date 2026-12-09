@@ -323,7 +323,11 @@ export default function MatchmakingPage() {
           setSearching(false);
           setActiveGameMode(null);
           await refreshUser();
-          navigate(paths.match(profile.current_room_id));
+          navigate(
+            profile.current_room_is_ranked
+              ? paths.rankedMatch(profile.current_room_id)
+              : paths.match(profile.current_room_id),
+          );
           return;
         }
 

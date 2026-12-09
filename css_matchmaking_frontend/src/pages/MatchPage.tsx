@@ -64,6 +64,10 @@ export default function MatchPage() {
         if (!isMounted) return;
 
         if (roomData.status === 'fulfilled') {
+          if (roomData.value.is_ranked) {
+            navigate(paths.rankedMatch(roomData.value.id), { replace: true });
+            return;
+          }
           setRoom(roomData.value);
           setError(null);
         } else {
@@ -362,7 +366,6 @@ export default function MatchPage() {
             </Box>
             <KeyValueList
               items={[
-                { label: 'Игра', value: 'Counter-Strike: Source' },
                 { label: 'Режим', value: gameMode },
                 { label: 'Статус', value: <Box component="span" sx={{ color: 'primary.main' }}>{currentStatus}</Box> },
                 { label: 'Карта', value: mapTitle },

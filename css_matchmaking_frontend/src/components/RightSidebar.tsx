@@ -84,7 +84,13 @@ export default function RightSidebar() {
       : `Игровых серверов онлайн: ${availableServers} из ${servers.length}`;
 
   const activeRoomId = user?.current_room_id ?? null;
-  const isOnActiveRoomPage = activeRoomId !== null && location.pathname === paths.match(activeRoomId);
+  const activeRoomPath =
+    activeRoomId !== null
+      ? user?.current_room_is_ranked
+        ? paths.rankedMatch(activeRoomId)
+        : paths.match(activeRoomId)
+      : null;
+  const isOnActiveRoomPage = activeRoomPath !== null && location.pathname === activeRoomPath;
 
   const handleLogout = () => {
     logout();
@@ -286,7 +292,7 @@ export default function RightSidebar() {
                 >
                   <Box
                     component={RouterLink}
-                    to={paths.match(activeRoomId)}
+                    to={activeRoomPath!}
                     aria-label={`Вернуться в комнату #${activeRoomId}`}
                     sx={{
                       width: '100%',

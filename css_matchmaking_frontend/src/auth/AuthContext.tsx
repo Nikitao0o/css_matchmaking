@@ -12,6 +12,7 @@ export interface AuthUser {
   wins: number;
   losses: number;
   current_room_id: number | null;
+  current_room_is_ranked: boolean;
   player: Player;
 }
 
@@ -43,6 +44,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       wins: profile.wins,
       losses: profile.losses,
       current_room_id: profile.current_room_id ?? null,
+      current_room_is_ranked: Boolean(profile.current_room_is_ranked),
       player: buildPlayerFromProfile(profile),
     };
     localStorage.setItem(STORAGE_KEY, String(profile.id));

@@ -40,6 +40,7 @@ const routes: RouteObject[] = [
           { path: paths.matchmaking, ...page(() => import('@/pages/MatchmakingPage')) },
           { path: paths.matches, ...page(() => import('@/pages/MatchesPage')) },
           { path: paths.match(), ...page(() => import('@/pages/MatchPage')) },
+          { path: paths.rankedMatch(), ...page(() => import('@/pages/RankedMatchPage')) },
           { path: paths.settings, ...page(() => import('@/pages/SettingsPage')) },
         ],
       },

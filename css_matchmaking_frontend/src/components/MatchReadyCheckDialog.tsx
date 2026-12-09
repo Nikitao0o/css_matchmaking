@@ -101,7 +101,7 @@ export default function MatchReadyCheckDialog() {
       if (rc.status === 'accepted' && rc.room_id !== null) {
         await refreshUser();
         setToast(`Матч подтверждён! Переход в комнату #${rc.room_id}…`);
-        navigate(paths.match(rc.room_id));
+        navigate(paths.rankedMatch(rc.room_id));
         return;
       }
 

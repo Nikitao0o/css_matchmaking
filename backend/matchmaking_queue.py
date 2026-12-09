@@ -13,7 +13,16 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from models import QueueEntry, User, MatchRoom, GameServer, MatchReadyCheck, ReadyCheckPlayer
+from models import (
+    QueueEntry,
+    User,
+    MatchRoom,
+    GameServer,
+    MatchReadyCheck,
+    ReadyCheckPlayer,
+    PartyMember,
+    RankedRoomMeta,
+)
 from rcon import apply_match_config
 
 READY_CHECK_TIMEOUT_SECONDS = 25
@@ -201,6 +210,13 @@ def find_match(db: Session, game_mode: str = "1v1") -> dict:
     try:
         db.add(room)
         db.flush()
+        db.add(
+            RankedRoomMeta(
+                room_id=room.id,
+                team_a_ids=",".join(str(e.user_id) for e in team_a),
+                team_b_ids=",".join(str(e.user_id) for e in team_b),
+            )
+        )
         for user in users:
             user.current_room_id = room.id
         server.status = "in_use"
@@ -340,6 +356,68 @@ def try_create_ready_check(db: Session, game_mode: str) -> Optional[MatchReadyCh
     return rc
 
 
+def _assign_balanced_party_teams(db: Session, users: list[User]) -> tuple[list[int], list[int]]:
+    """Split matched users into Team A / Team B while keeping party members together and balancing ELO."""
+    team_size = max(1, len(users) // 2)
+    user_ids = [u.id for u in users]
+    elo_by_id = {u.id: (u.stats.elo if u.stats else 1000) for u in users}
+
+    memberships = (
+        db.query(PartyMember)
+        .filter(PartyMember.user_id.in_(user_ids))
+        .all()
+    ) if user_ids else []
+    lobby_by_user = {m.user_id: m.lobby_id for m in memberships}
+
+    # Group players by party lobby (solo players become 1-player groups)
+    groups_map: dict[str, list[int]] = {}
+    for uid in user_ids:
+        lid = lobby_by_user.get(uid)
+        key = f"lobby:{lid}" if lid is not None else f"solo:{uid}"
+        groups_map.setdefault(key, []).append(uid)
+
+    # Largest parties first, then highest total ELO
+    groups = sorted(
+        groups_map.values(),
+        key=lambda g: (len(g), sum(elo_by_id.get(uid, 1000) for uid in g)),
+        reverse=True,
+    )
+
+    team_a: list[int] = []
+    team_b: list[int] = []
+    elo_a = 0
+    elo_b = 0
+
+    for group in groups:
+        g_elo = sum(elo_by_id.get(uid, 1000) for uid in group)
+        can_a = len(team_a) + len(group) <= team_size
+        can_b = len(team_b) + len(group) <= team_size
+        if can_a and can_b:
+            if len(team_a) < len(team_b) or (len(team_a) == len(team_b) and elo_a <= elo_b):
+                team_a.extend(group)
+                elo_a += g_elo
+            else:
+                team_b.extend(group)
+                elo_b += g_elo
+        elif can_a:
+            team_a.extend(group)
+            elo_a += g_elo
+        elif can_b:
+            team_b.extend(group)
+            elo_b += g_elo
+        else:
+            # Fallback if group doesn't cleanly fit remaining capacity
+            for uid in group:
+                if len(team_a) < team_size:
+                    team_a.append(uid)
+                    elo_a += elo_by_id.get(uid, 1000)
+                else:
+                    team_b.append(uid)
+                    elo_b += elo_by_id.get(uid, 1000)
+
+    return team_a, team_b
+
+
 def finalize_ready_check_room(db: Session, rc: MatchReadyCheck) -> MatchRoom:
     """Create the match room once every player in the ready check accepted."""
     if rc.room_id is not None:
@@ -350,6 +428,7 @@ def finalize_ready_check_room(db: Session, rc: MatchReadyCheck) -> MatchRoom:
     required = MODE_SIZES.get(rc.game_mode, 2)
     user_ids = [p.user_id for p in rc.players]
     users = db.query(User).filter(User.id.in_(user_ids)).all()
+    team_a_ids, team_b_ids = _assign_balanced_party_teams(db, users)
 
     server = (
         db.query(GameServer)
@@ -368,6 +447,14 @@ def finalize_ready_check_room(db: Session, rc: MatchReadyCheck) -> MatchRoom:
     )
     db.add(room)
     db.flush()
+
+    db.add(
+        RankedRoomMeta(
+            room_id=room.id,
+            team_a_ids=",".join(str(uid) for uid in team_a_ids),
+            team_b_ids=",".join(str(uid) for uid in team_b_ids),
+        )
+    )
 
     for user in users:
         user.current_room_id = room.id

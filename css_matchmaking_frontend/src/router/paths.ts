@@ -6,6 +6,7 @@ export const paths = {
   login: '/login',
   matches: '/matches',
   match: (id: string | number = ':id') => `/matches/${id}`,
+  rankedMatch: (id: string | number = ':id') => `/ranked/matches/${id}`,
   rankings: '/rankings',
   players: '/players',
   player: (name: string = ':name') => `/players/${name}`,

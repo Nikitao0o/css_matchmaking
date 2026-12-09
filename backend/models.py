@@ -205,3 +205,15 @@ class PartyInvite(Base):
     lobby = relationship("PartyLobby", back_populates="invites")
     inviter = relationship("User", foreign_keys=[inviter_id])
     invitee = relationship("User", foreign_keys=[invitee_id])
+
+
+class RankedRoomMeta(Base):
+    __tablename__ = "ranked_room_meta"
+
+    id = Column(Integer, primary_key=True, index=True)
+    room_id = Column(Integer, ForeignKey("match_rooms.id"), unique=True, nullable=False, index=True)
+    team_a_ids = Column(String, nullable=False, default="")  # comma-separated user IDs
+    team_b_ids = Column(String, nullable=False, default="")  # comma-separated user IDs
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    room = relationship("MatchRoom")

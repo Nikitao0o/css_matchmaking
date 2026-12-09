@@ -8,6 +8,7 @@ export interface UserProfileResponse {
   country?: string | null;
   avatar_url?: string | null;
   current_room_id?: number | null;
+  current_room_is_ranked?: boolean;
   last_played?: string | null;
 }
 
@@ -31,6 +32,21 @@ export interface DevCreateUserResponse {
 export interface RoomPlayer {
   id: number;
   username: string;
+  elo?: number;
+  matches_played?: number;
+  wins?: number;
+  losses?: number;
+  country?: string | null;
+  avatar_url?: string | null;
+  team?: 'A' | 'B' | null;
+}
+
+export interface RoomServerInfo {
+  id: number;
+  name: string;
+  ip: string;
+  port: number;
+  region?: string | null;
 }
 
 export interface RoomResponse {
@@ -39,7 +55,16 @@ export interface RoomResponse {
   game_mode: string;
   map_name: string;
   bot_quota: number;
+  is_ranked?: boolean;
+  created_at?: string | null;
+  server?: RoomServerInfo | null;
+  connect?: string | null;
+  steam_link?: string | null;
   players: RoomPlayer[];
+  teams?: {
+    A: number[];
+    B: number[];
+  };
 }
 
 export interface RoomMutationResponse {

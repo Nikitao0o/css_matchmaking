@@ -1,6 +1,15 @@
 import os
 from fastapi import FastAPI, Depends, HTTPException, Request
-from models import MatchReport, MatchRoom, GameServer, QueueEntry, PlayerStats, User
+from models import (
+    MatchReport,
+    MatchRoom,
+    GameServer,
+    QueueEntry,
+    PlayerStats,
+    User,
+    MatchReadyCheck,
+    RankedRoomMeta,
+)
 from database import Base, engine, get_db
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -200,6 +209,27 @@ async def dev_login(user_id: int, db: Session = Depends(get_db)):
     }
 
 
+def _is_ranked_room(room_id: Optional[int], db: Session) -> bool:
+    if not room_id:
+        return False
+    if db.query(RankedRoomMeta.id).filter(RankedRoomMeta.room_id == room_id).first():
+        return True
+    if db.query(MatchReadyCheck.id).filter(MatchReadyCheck.room_id == room_id).first():
+        return True
+    return False
+
+
+def _parse_id_csv(raw: Optional[str]) -> list[int]:
+    if not raw:
+        return []
+    result: list[int] = []
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if cleaned.isdigit():
+            result.append(int(cleaned))
+    return result
+
+
 def _serialize_user_profile(user: User, db: Session) -> dict:
     # if no stats of already created user id db
     if not user.stats:
@@ -217,6 +247,7 @@ def _serialize_user_profile(user: User, db: Session) -> dict:
         "last_played": user.last_played,
         "steam_link": f"https://steamcommunity.com/profiles/{user.steam_id}",
         "current_room_id": user.current_room_id,
+        "current_room_is_ranked": _is_ranked_room(user.current_room_id, db),
         "elo": user.stats.elo if user.stats else 1000,
         "matches_played": user.stats.matches_played if user.stats else 0,
         "wins": user.stats.wins if user.stats else 0,
@@ -277,6 +308,8 @@ def join_room(room_id: int, user_id: int, db: Session = Depends(get_db)):
     room = db.query(MatchRoom).filter(MatchRoom.id == room_id).first()
     if not room:
         raise HTTPException(404, "Room not found")
+    if _is_ranked_room(room.id, db):
+        raise HTTPException(403, "Управление состоянием рейтингового матча недоступно игрокам")
     if room.status != "waiting":
         raise HTTPException(400, "Room is not accepting players")
 
@@ -296,6 +329,8 @@ def join_room(room_id: int, user_id: int, db: Session = Depends(get_db)):
 
 @app.post("/rooms/{room_id}/leave")
 def leave_room(room_id: int, user_id: int, db: Session = Depends(get_db)):
+    if _is_ranked_room(room_id, db):
+        raise HTTPException(403, "Управление состоянием рейтингового матча недоступно игрокам")
     user = db.query(User).filter(User.id == user_id).first()
     if not user or user.current_room_id != room_id:
         raise HTTPException(400, "You are not in this room")
@@ -318,20 +353,64 @@ def get_room(room_id: int, db: Session = Depends(get_db)):
         raise HTTPException(404, "Room not found")
 
     server = room.game_server
+    ranked_meta = db.query(RankedRoomMeta).filter(RankedRoomMeta.room_id == room.id).first()
+    is_ranked = ranked_meta is not None or _is_ranked_room(room.id, db)
+
+    team_a_ids = _parse_id_csv(ranked_meta.team_a_ids) if ranked_meta else []
+    team_b_ids = _parse_id_csv(ranked_meta.team_b_ids) if ranked_meta else []
+    team_a_set = set(team_a_ids)
+    team_b_set = set(team_b_ids)
+
+    room_users = list(room.players)
+    if is_ranked and not room_users and (team_a_ids or team_b_ids):
+        ordered_ids = team_a_ids + team_b_ids
+        users_by_id = {
+            u.id: u for u in db.query(User).filter(User.id.in_(ordered_ids)).all()
+        }
+        room_users = [users_by_id[uid] for uid in ordered_ids if uid in users_by_id]
+
+    if not team_a_set and not team_b_set and room_users:
+        half = (len(room_users) + 1) // 2
+        team_a_ids = [u.id for u in room_users[:half]]
+        team_b_ids = [u.id for u in room_users[half:]]
+        team_a_set = set(team_a_ids)
+        team_b_set = set(team_b_ids)
+
+    serialized_players = []
+    for p in room_users:
+        stats = p.stats
+        team_label = "A" if p.id in team_a_set else ("B" if p.id in team_b_set else None)
+        serialized_players.append({
+            "id": p.id,
+            "username": p.username or f"Player_{p.id}",
+            "elo": stats.elo if stats else 1000,
+            "matches_played": stats.matches_played if stats else 0,
+            "wins": stats.wins if stats else 0,
+            "losses": stats.losses if stats else 0,
+            "country": p.country,
+            "avatar_url": p.avatar_url,
+            "team": team_label,
+        })
+
     return {
         "id": room.id,
         "status": room.status,
         "game_mode": room.game_mode,
         "map_name": room.map_name,
         "bot_quota": room.bot_quota,
+        "is_ranked": is_ranked,
+        "created_at": room.created_at.isoformat() if room.created_at else None,
         "server": {
             "id": server.id,
             "name": server.name,
             "ip": server.ip,
             "port": server.port,
+            "region": server.region,
         } if server else None,
         "connect": f"connect {server.ip}:{server.port}" if server else None,
-        "players": [{"id": p.id, "username": p.username} for p in room.players],
+        "steam_link": f"steam://connect/{server.ip}:{server.port}" if server else None,
+        "players": serialized_players,
+        "teams": {"A": team_a_ids, "B": team_b_ids},
     }
 
 @app.get("/servers")
@@ -391,14 +470,16 @@ def dev_reset_state(db: Session = Depends(get_db)):
         PartyInvite,
         PartyMember,
         PartyLobby,
+        RankedRoomMeta,
     )
 
-    # 0. Clear lobbies, invites and ready checks
+    # 0. Clear lobbies, invites, ready checks and ranked room metadata
     db.query(PartyInvite).delete(synchronize_session=False)
     db.query(PartyMember).delete(synchronize_session=False)
     db.query(PartyLobby).delete(synchronize_session=False)
     db.query(ReadyCheckPlayer).delete(synchronize_session=False)
     db.query(MatchReadyCheck).delete(synchronize_session=False)
+    db.query(RankedRoomMeta).delete(synchronize_session=False)
     db.commit()
 
     # 1. Detach players from rooms
@@ -436,6 +517,8 @@ def end_match_endpoint(room_id: int, db: Session = Depends(get_db)):
     room = db.query(MatchRoom).filter(MatchRoom.id == room_id).first()
     if not room:
         raise HTTPException(404, "Room not found")
+    if _is_ranked_room(room.id, db):
+        raise HTTPException(403, "Управление состоянием рейтингового матча недоступно игрокам")
 
     room.status = "finished"
     for player in room.players:
@@ -474,6 +557,8 @@ def start_match_endpoint(
     room = db.query(MatchRoom).filter(MatchRoom.id == room_id).first()
     if not room:
         raise HTTPException(404, "Room not found")
+    if _is_ranked_room(room.id, db):
+        raise HTTPException(403, "Управление состоянием рейтингового матча недоступно игрокам")
     if not room.game_server:
         raise HTTPException(400, "Room has no assigned game server")
 
