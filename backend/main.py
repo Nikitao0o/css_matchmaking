@@ -2,6 +2,7 @@ import os
 from fastapi import FastAPI, Depends, HTTPException, Request
 from models import MatchReport, MatchRoom, GameServer, QueueEntry, PlayerStats, User
 from database import Base, engine, get_db
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from fastapi_steam import SteamAuth, SteamUser
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,7 +18,9 @@ from fastapi.responses import RedirectResponse
 
 app = FastAPI()
 from queue_routes import router as queue_router
+from lobby_routes import router as lobby_router
 app.include_router(queue_router)
+app.include_router(lobby_router)
 
 Base.metadata.create_all(bind=engine)
 
@@ -55,6 +58,7 @@ async def report_match_data(report: MatchReport):
 
 # ---------- Auth ----------
 
+@app.get("/auth/steam/login")
 @app.get("/login")
 async def login(request: Request):
     token = steam.generate_state()
@@ -196,12 +200,7 @@ async def dev_login(user_id: int, db: Session = Depends(get_db)):
     }
 
 
-@app.get("/profile/{user_id}")
-def get_profile(user_id: int, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(404, "User not found")
-
+def _serialize_user_profile(user: User, db: Session) -> dict:
     # if no stats of already created user id db
     if not user.stats:
         user.stats = PlayerStats()
@@ -223,6 +222,27 @@ def get_profile(user_id: int, db: Session = Depends(get_db)):
         "wins": user.stats.wins if user.stats else 0,
         "losses": user.stats.losses if user.stats else 0,
     }
+
+
+@app.get("/profile/by-name/{username}")
+def get_profile_by_name(username: str, db: Session = Depends(get_db)):
+    cleaned = username.strip()
+    user = (
+        db.query(User)
+        .filter(func.lower(User.username) == cleaned.lower())
+        .first()
+    )
+    if not user:
+        raise HTTPException(404, "User not found")
+    return _serialize_user_profile(user, db)
+
+
+@app.get("/profile/{user_id}")
+def get_profile(user_id: int, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(404, "User not found")
+    return _serialize_user_profile(user, db)
 
 
 # ---------- Rooms ----------
@@ -361,7 +381,25 @@ def dev_reset_state(db: Session = Depends(get_db)):
     if os.getenv("ENV", "dev") == "production":
         raise HTTPException(403, "Dev endpoint disabled")
 
-    from models import User, MatchRoom, GameServer, QueueEntry
+    from models import (
+        User,
+        MatchRoom,
+        GameServer,
+        QueueEntry,
+        MatchReadyCheck,
+        ReadyCheckPlayer,
+        PartyInvite,
+        PartyMember,
+        PartyLobby,
+    )
+
+    # 0. Clear lobbies, invites and ready checks
+    db.query(PartyInvite).delete(synchronize_session=False)
+    db.query(PartyMember).delete(synchronize_session=False)
+    db.query(PartyLobby).delete(synchronize_session=False)
+    db.query(ReadyCheckPlayer).delete(synchronize_session=False)
+    db.query(MatchReadyCheck).delete(synchronize_session=False)
+    db.commit()
 
     # 1. Detach players from rooms
     detached = db.query(User).filter(User.current_room_id.isnot(None)).update(

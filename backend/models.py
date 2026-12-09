@@ -150,3 +150,58 @@ class ReadyCheckPlayer(Base):
 
     ready_check = relationship("MatchReadyCheck", back_populates="players")
     user = relationship("User")
+
+
+class PartyLobby(Base):
+    __tablename__ = "party_lobbies"
+
+    id = Column(Integer, primary_key=True, index=True)
+    leader_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    game_mode = Column(String, nullable=False, default="1v1")  # 1v1, 2v2, 5v5
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+    leader = relationship("User", foreign_keys=[leader_id])
+    members = relationship(
+        "PartyMember",
+        back_populates="lobby",
+        cascade="all, delete-orphan",
+        order_by="PartyMember.joined_at, PartyMember.id",
+    )
+    invites = relationship(
+        "PartyInvite",
+        back_populates="lobby",
+        cascade="all, delete-orphan",
+        order_by="PartyInvite.created_at.desc()",
+    )
+
+
+class PartyMember(Base):
+    __tablename__ = "party_members"
+
+    id = Column(Integer, primary_key=True, index=True)
+    lobby_id = Column(Integer, ForeignKey("party_lobbies.id"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), unique=True, nullable=False, index=True)
+    slot_index = Column(Integer, nullable=True)
+    joined_at = Column(DateTime, default=datetime.utcnow)
+
+    lobby = relationship("PartyLobby", back_populates="members")
+    user = relationship("User")
+
+
+class PartyInvite(Base):
+    __tablename__ = "party_invites"
+
+    id = Column(Integer, primary_key=True, index=True)
+    lobby_id = Column(Integer, ForeignKey("party_lobbies.id"), nullable=False, index=True)
+    inviter_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    invitee_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    slot_index = Column(Integer, nullable=True)
+    status = Column(String, nullable=False, default="pending")  # pending, accepted, declined, cancelled, expired
+    created_at = Column(DateTime, default=datetime.utcnow)
+    expires_at = Column(DateTime, nullable=False)
+    responded_at = Column(DateTime, nullable=True)
+
+    lobby = relationship("PartyLobby", back_populates="invites")
+    inviter = relationship("User", foreign_keys=[inviter_id])
+    invitee = relationship("User", foreign_keys=[invitee_id])

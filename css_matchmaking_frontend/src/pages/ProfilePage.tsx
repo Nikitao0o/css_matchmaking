@@ -1,5 +1,4 @@
 import SettingsOutlined from '@mui/icons-material/SettingsOutlined';
-import VerifiedUserOutlined from '@mui/icons-material/VerifiedUserOutlined';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -15,7 +14,6 @@ import KeyValueList from '@/components/KeyValueList';
 import PageHeader from '@/components/PageHeader';
 import Panel from '@/components/Panel';
 import PlayerAvatar from '@/components/PlayerAvatar';
-import StatusBadge from '@/components/StatusBadge';
 import { paths } from '@/router/paths';
 import { getCountryName } from '@/constants/countries';
 import { colors } from '@/theme';
@@ -146,17 +144,10 @@ export default function ProfilePage() {
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 3 }}>
           <PlayerAvatar initials={initials} size={64} sx={{ fontSize: 26 }} />
           <Box>
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
-              <Typography sx={{ fontSize: 24, fontWeight: 600, lineHeight: 1.2 }}>{username}</Typography>
-              <StatusBadge label="ONLINE" />
-            </Box>
+            <Typography sx={{ fontSize: 24, fontWeight: 600, lineHeight: 1.2 }}>{username}</Typography>
             <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
               ID: #{profileData.id} · Counter-Strike: Source Player
             </Typography>
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, mt: 0.75, color: 'text.secondary', fontSize: 12 }}>
-              <VerifiedUserOutlined sx={{ fontSize: 14, color: 'success.main' }} />
-              Подтвержденный профиль CS:S
-            </Box>
           </Box>
         </Box>
 

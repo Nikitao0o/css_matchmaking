@@ -1,8 +1,9 @@
 import Check from '@mui/icons-material/Check';
 import EmojiEvents from '@mui/icons-material/EmojiEvents';
+import LogoutOutlined from '@mui/icons-material/LogoutOutlined';
 import MapOutlined from '@mui/icons-material/MapOutlined';
 import Search from '@mui/icons-material/Search';
-import Verified from '@mui/icons-material/Verified';
+import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Dialog from '@mui/material/Dialog';
@@ -14,16 +15,25 @@ import Snackbar from '@mui/material/Snackbar';
 import Stack from '@mui/material/Stack';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  cancelLobbyInvite,
   createRoom,
+  emitLobbyUpdated,
+  fetchCurrentLobby,
   fetchProfile,
-  fetchProfileByName,
   getQueueStatus,
   joinQueue,
+  kickLobbyMember,
+  leaveLobby,
   leaveQueue,
-  type UserProfileResponse,
+  LOBBY_UPDATED_EVENT,
+  sendLobbyInvite,
+  updateLobbyMode,
+  type LobbyInvite,
+  type LobbyMember,
+  type PartyLobbyData,
 } from '@/api';
 import { ApiError } from '@/api/client';
 import { useAuth } from '@/auth/AuthContext';
@@ -53,7 +63,47 @@ const FORMAT_TO_GAME_MODE: Record<MatchFormat, string> = {
   '1х1': '1v1',
 };
 
+const FORMAT_MAX_PLAYERS: Record<MatchFormat, number> = {
+  '1х1': 1,
+  '2х2': 2,
+  '5х5': 5,
+};
+
 const ALL_GAME_MODES = ['1v1', '2v2', '5v5'] as const;
+
+function pluralizePlayers(count: number): string {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return 'игрок';
+  if (mod10 >= 2 && mod10 <= 4 && !(mod100 >= 12 && mod100 <= 14)) return 'игрока';
+  return 'игроков';
+}
+
+function buildPlayerFromLobbyMember(member: LobbyMember): Player {
+  return buildPlayerFromProfile({
+    id: member.user_id,
+    username: member.username,
+    elo: member.elo,
+    matches_played: member.matches_played,
+    wins: member.wins,
+    losses: member.losses,
+    country: member.country,
+    avatar_url: member.avatar_url,
+    current_room_id: member.current_room_id,
+  });
+}
+
+function buildPlayerFromInvite(invite: LobbyInvite): Player {
+  return buildPlayerFromProfile({
+    id: invite.invitee_id,
+    username: invite.invitee_username,
+    elo: invite.invitee_elo,
+    matches_played: 0,
+    wins: 0,
+    losses: 0,
+    country: invite.invitee_country,
+  });
+}
 
 export default function MatchmakingPage() {
   const navigate = useNavigate();
@@ -68,13 +118,8 @@ export default function MatchmakingPage() {
   };
 
   const [format, setFormat] = useState<MatchFormat>('1х1');
-
-  const [teammateSlots, setTeammateSlots] = useState<{ [index: number]: TeammateSlot }>({
-    0: {},
-    1: {},
-    3: {},
-    4: {},
-  });
+  const [lobby, setLobby] = useState<PartyLobbyData | null>(null);
+  const [modeWarning, setModeWarning] = useState<string | null>(null);
 
   const [selectedMaps, setSelectedMaps] = useState<string[]>(MAP_POOL.map((m) => m.id));
   const [searching, setSearching] = useState(false);
@@ -89,6 +134,126 @@ export default function MatchmakingPage() {
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const queueRequestInFlight = useRef(false);
+
+  const prevPendingInvitesRef = useRef<Map<number, { inviteeId: number; username: string }>>(new Map());
+  const cancelledInviteIdsRef = useRef<Set<number>>(new Set());
+  const wasInPartyRef = useRef(false);
+  const leftByMeRef = useRef(false);
+  const searchingRef = useRef(searching);
+  searchingRef.current = searching;
+
+  const applyLobbySnapshot = useCallback(
+    (nextLobby: PartyLobbyData | null) => {
+      const nextMemberIds = new Set((nextLobby?.members ?? []).map((m) => m.user_id));
+      const nextPendingMap = new Map<number, { inviteeId: number; username: string }>();
+      for (const inv of nextLobby?.pending_invites ?? []) {
+        nextPendingMap.set(inv.id, {
+          inviteeId: inv.invitee_id,
+          username: inv.invitee_username,
+        });
+      }
+
+      // Уведомляем капитана, если отправленное приглашение было принято или отклонено
+      if (nextLobby && nextLobby.leader_id === user?.id) {
+        for (const [invId, info] of prevPendingInvitesRef.current.entries()) {
+          if (!nextPendingMap.has(invId)) {
+            if (cancelledInviteIdsRef.current.has(invId)) {
+              cancelledInviteIdsRef.current.delete(invId);
+            } else if (nextMemberIds.has(info.inviteeId)) {
+              setToast(`Игрок ${info.username} принял приглашение и вошёл в лобби`);
+            } else {
+              setToast(`Игрок ${info.username} отклонил приглашение`);
+            }
+          }
+        }
+      }
+
+      // Уведомляем участника, если его исключили из лобби
+      const isNowInParty = Boolean(nextLobby && nextLobby.members.length > 1);
+      if (wasInPartyRef.current && !isNowInParty && !leftByMeRef.current && nextLobby === null) {
+        setToast('Вы больше не состоите в лобби');
+      }
+      if (!isNowInParty) {
+        leftByMeRef.current = false;
+      }
+
+      wasInPartyRef.current = isNowInParty;
+      prevPendingInvitesRef.current = nextPendingMap;
+      setLobby(nextLobby);
+
+      if (nextLobby) {
+        const syncedFormat = GAME_MODE_TO_FORMAT[nextLobby.game_mode];
+        if (syncedFormat) {
+          setFormat(syncedFormat);
+        }
+        // Автоматически убираем предупреждение о режиме, если игроков стало достаточно мало
+        if (nextLobby.members.length <= 1) {
+          setModeWarning(null);
+        }
+      } else {
+        setModeWarning(null);
+      }
+    },
+    [user?.id],
+  );
+
+  // Синхронизация состояния лобби с бэкендом
+  useEffect(() => {
+    if (!user?.id) {
+      setLobby(null);
+      return;
+    }
+
+    let active = true;
+    let inFlight = false;
+
+    const syncLobby = async () => {
+      if (!active || inFlight) return;
+      inFlight = true;
+      try {
+        const res = await fetchCurrentLobby(user.id);
+        if (!active) return;
+        applyLobbySnapshot(res.lobby);
+
+        // Если мы участник лобби и капитан уже запустил поиск матча, синхронизируем состояние очереди
+        if (!searchingRef.current && res.lobby && res.lobby.members.length > 1) {
+          const modeToCheck = FORMAT_TO_GAME_MODE[GAME_MODE_TO_FORMAT[res.lobby.game_mode] ?? '2х2'];
+          const status = await getQueueStatus(modeToCheck);
+          if (!active) return;
+          const entry = status.players.find((p) => p.user_id === user.id);
+          if (entry) {
+            const matchedFormat = GAME_MODE_TO_FORMAT[status.game_mode];
+            if (matchedFormat) setFormat(matchedFormat);
+            setActiveGameMode(status.game_mode);
+            setQueueSize(status.count);
+            setRequiredPlayers(status.required_players ?? null);
+            setElapsed(entry.waiting_s ?? 0);
+            setSearching(true);
+          }
+        }
+      } catch (err: unknown) {
+        console.warn('[LOBBY SYNC] Не удалось обновить состояние лобби:', err);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const onLobbyUpdated = () => {
+      void syncLobby();
+    };
+
+    void syncLobby();
+    const intervalId = window.setInterval(() => {
+      void syncLobby();
+    }, 2500);
+
+    window.addEventListener(LOBBY_UPDATED_EVENT, onLobbyUpdated);
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+      window.removeEventListener(LOBBY_UPDATED_EVENT, onLobbyUpdated);
+    };
+  }, [user?.id, applyLobbySnapshot]);
 
   useEffect(() => {
     if (!user?.id) return;
@@ -208,33 +373,139 @@ export default function MatchmakingPage() {
 
   const levelProgress = useMemo(() => getLevelProgress(me.elo, me.level), [me.elo, me.level]);
 
+  const isCaptain = !lobby || lobby.leader_id === user?.id;
+  const lobbyMemberCount = lobby ? lobby.members.length : 1;
+  const isInParty = lobby !== null && lobby.members.length > 1;
+
   const activeSlotIndexes = useMemo(() => {
     if (format === '1х1') return [];
     if (format === '2х2') return [3];
     return [0, 1, 3, 4];
   }, [format]);
 
+  const captainPlayer = useMemo<Player>(() => {
+    if (!lobby) return me;
+    const leaderMember =
+      lobby.members.find((m) => m.user_id === lobby.leader_id) ?? lobby.members[0];
+    if (!leaderMember || leaderMember.user_id === user?.id) return me;
+    return buildPlayerFromLobbyMember(leaderMember);
+  }, [lobby, me, user?.id]);
+
+  // Динамически распределяем участников и ожидающие приглашения по видимым слотам
+  const teammateSlots = useMemo<{ [index: number]: TeammateSlot }>(() => {
+    const slots: { [index: number]: TeammateSlot } = {
+      0: {},
+      1: {},
+      3: {},
+      4: {},
+    };
+
+    if (!lobby || activeSlotIndexes.length === 0) {
+      return slots;
+    }
+
+    const usedSlots = new Set<number>();
+    const otherMembers = lobby.members.filter((m) => m.user_id !== lobby.leader_id);
+
+    // Сначала ставим участников в их сохранённые слоты, если они видимы
+    const unplacedMembers: LobbyMember[] = [];
+    for (const member of otherMembers) {
+      if (
+        member.slot_index !== null &&
+        activeSlotIndexes.includes(member.slot_index) &&
+        !usedSlots.has(member.slot_index)
+      ) {
+        usedSlots.add(member.slot_index);
+        slots[member.slot_index] = {
+          userId: member.user_id,
+          player: member.user_id === user?.id ? me : buildPlayerFromLobbyMember(member),
+          isCurrentUser: member.user_id === user?.id,
+        };
+      } else {
+        unplacedMembers.push(member);
+      }
+    }
+
+    // Остальных участников размещаем в первые свободные видимые слоты
+    for (const member of unplacedMembers) {
+      const freeSlot = activeSlotIndexes.find((idx) => !usedSlots.has(idx));
+      if (freeSlot === undefined) break;
+      usedSlots.add(freeSlot);
+      slots[freeSlot] = {
+        userId: member.user_id,
+        player: member.user_id === user?.id ? me : buildPlayerFromLobbyMember(member),
+        isCurrentUser: member.user_id === user?.id,
+      };
+    }
+
+    // Затем размещаем активные отправленные приглашения
+    const unplacedInvites: LobbyInvite[] = [];
+    for (const invite of lobby.pending_invites) {
+      if (
+        invite.slot_index !== null &&
+        activeSlotIndexes.includes(invite.slot_index) &&
+        !usedSlots.has(invite.slot_index)
+      ) {
+        usedSlots.add(invite.slot_index);
+        slots[invite.slot_index] = {
+          pendingInvite: {
+            inviteId: invite.id,
+            player: buildPlayerFromInvite(invite),
+          },
+        };
+      } else {
+        unplacedInvites.push(invite);
+      }
+    }
+
+    for (const invite of unplacedInvites) {
+      const freeSlot = activeSlotIndexes.find((idx) => !usedSlots.has(idx));
+      if (freeSlot === undefined) break;
+      usedSlots.add(freeSlot);
+      slots[freeSlot] = {
+        pendingInvite: {
+          inviteId: invite.id,
+          player: buildPlayerFromInvite(invite),
+        },
+      };
+    }
+
+    return slots;
+  }, [lobby, activeSlotIndexes, user?.id, me]);
+
   const lobbyPlayerNames = useMemo(() => {
     const names = new Set<string>();
     if (me.name) names.add(me.name.trim().toLowerCase());
-    activeSlotIndexes.forEach((slotIdx) => {
-      const slot = teammateSlots[slotIdx];
-      if (slot?.player?.name) {
-        names.add(slot.player.name.trim().toLowerCase());
-      }
-    });
+    for (const member of lobby?.members ?? []) {
+      if (member.username) names.add(member.username.trim().toLowerCase());
+    }
     return names;
-  }, [me.name, teammateSlots, activeSlotIndexes]);
+  }, [me.name, lobby]);
 
   const lobbyPlayerIds = useMemo(() => {
     const ids = new Set<number>();
     if (user?.id) ids.add(user.id);
-    activeSlotIndexes.forEach((slotIdx) => {
-      const slot = teammateSlots[slotIdx];
-      if (slot?.userId) ids.add(slot.userId);
-    });
+    for (const member of lobby?.members ?? []) {
+      ids.add(member.user_id);
+    }
     return ids;
-  }, [user, teammateSlots, activeSlotIndexes]);
+  }, [user?.id, lobby]);
+
+  const pendingInviteNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const inv of lobby?.pending_invites ?? []) {
+      if (inv.invitee_username) names.add(inv.invitee_username.trim().toLowerCase());
+    }
+    return names;
+  }, [lobby]);
+
+  const pendingInviteIds = useMemo(() => {
+    const ids = new Set<number>();
+    for (const inv of lobby?.pending_invites ?? []) {
+      ids.add(inv.invitee_id);
+    }
+    return ids;
+  }, [lobby]);
 
   const isCustomAlreadyInLobby = useMemo(() => {
     const trimmed = customName.trim().toLowerCase();
@@ -243,6 +514,59 @@ export default function MatchmakingPage() {
     if (/^\d+$/.test(trimmed) && lobbyPlayerIds.has(Number(trimmed))) return true;
     return false;
   }, [customName, lobbyPlayerNames, lobbyPlayerIds]);
+
+  const isCustomAlreadyInvited = useMemo(() => {
+    const trimmed = customName.trim().toLowerCase();
+    if (!trimmed) return false;
+    if (pendingInviteNames.has(trimmed)) return true;
+    if (/^\d+$/.test(trimmed) && pendingInviteIds.has(Number(trimmed))) return true;
+    return false;
+  }, [customName, pendingInviteNames, pendingInviteIds]);
+
+  const handleFormatChange = async (fmtOption: MatchFormat) => {
+    if (searching || queueRequestPending) {
+      const msg = 'Нельзя сменить режим во время поиска матча';
+      setModeWarning(msg);
+      setToast(msg);
+      return;
+    }
+
+    if (!isCaptain) {
+      const msg = 'Только капитан лобби может менять режим игры';
+      setModeWarning(msg);
+      setToast(msg);
+      return;
+    }
+
+    if (fmtOption === format) {
+      setModeWarning(null);
+      return;
+    }
+
+    const maxAllowed = FORMAT_MAX_PLAYERS[fmtOption];
+    if (lobbyMemberCount > maxAllowed) {
+      const msg = `Нельзя переключиться на режим ${fmtOption}: в лобби сейчас ${lobbyMemberCount} ${pluralizePlayers(lobbyMemberCount)} (максимум ${maxAllowed}). Сначала исключите лишних игроков.`;
+      setModeWarning(msg);
+      setToast(msg);
+      return;
+    }
+
+    setModeWarning(null);
+    const prevFormat = format;
+    setFormat(fmtOption);
+
+    if (!user?.id) return;
+    try {
+      const res = await updateLobbyMode(user.id, FORMAT_TO_GAME_MODE[fmtOption]);
+      applyLobbySnapshot(res.lobby);
+      emitLobbyUpdated();
+    } catch (err: unknown) {
+      setFormat(prevFormat);
+      const msg = err instanceof Error ? err.message : 'Не удалось изменить режим лобби';
+      setModeWarning(msg);
+      setToast(msg);
+    }
+  };
 
   const handleCreateRoom = async () => {
     if (!user) {
@@ -288,6 +612,11 @@ export default function MatchmakingPage() {
     if (queueRequestInFlight.current) {
       return;
     }
+    if (!isCaptain && !searching) {
+      setToast('Запустить поиск матча может только капитан лобби');
+      return;
+    }
+
     queueRequestInFlight.current = true;
     setQueueRequestPending(true);
 
@@ -415,77 +744,105 @@ export default function MatchmakingPage() {
     setInviteLoading(false);
   };
 
-  const addTeammate = (slotIndex: number, player: Player, userId: number) => {
-    const normalizedName = player.name.trim().toLowerCase();
-    if (lobbyPlayerIds.has(userId) || lobbyPlayerNames.has(normalizedName)) {
-      setInviteError(`Игрок ${player.name} уже находится в лобби`);
+  const handleOpenInvite = (slotIdx: number) => {
+    if (!user) {
+      navigate(paths.login);
       return;
     }
-    setTeammateSlots((prev) => {
-      const next = { ...prev };
-      Object.keys(next).forEach((key) => {
-        const k = Number(key);
-        if (
-          next[k]?.userId === userId ||
-          next[k]?.player?.name.trim().toLowerCase() === normalizedName
-        ) {
-          next[k] = {};
-        }
-      });
-      next[slotIndex] = { userId, player, ready: true };
-      return next;
-    });
-    closeInviteDialog();
-    setToast(`Игрок ${player.name} добавлен в пати`);
+    if (!isCaptain) {
+      setToast('Приглашать игроков может только капитан лобби');
+      return;
+    }
+    if (searching) {
+      setToast('Нельзя приглашать игроков во время поиска матча');
+      return;
+    }
+    setInviteSlot(slotIdx);
   };
 
   const handleInviteSubmit = async () => {
     const trimmed = customName.trim();
-    if (inviteSlot === null || !trimmed || isCustomAlreadyInLobby || inviteLoading) return;
+    if (
+      !user?.id ||
+      inviteSlot === null ||
+      !trimmed ||
+      isCustomAlreadyInLobby ||
+      isCustomAlreadyInvited ||
+      inviteLoading
+    ) {
+      return;
+    }
 
     setInviteLoading(true);
     setInviteError(null);
 
     try {
-      let profile: UserProfileResponse | null = null;
-
-      if (/^\d+$/.test(trimmed)) {
-        profile = await fetchProfile(Number(trimmed));
-      } else {
-        profile = await fetchProfileByName(trimmed);
-      }
-
-      if (!profile) {
-        setInviteError('Аккаунт игрока не найден');
-        return;
-      }
-
-      if (profile.current_room_id != null) {
-        setInviteError('Этот игрок сейчас находится в другом матче');
-        return;
-      }
-
-      const realPlayer = buildPlayerFromProfile(profile);
-      addTeammate(inviteSlot, realPlayer, profile.id);
+      const res = await sendLobbyInvite(
+        user.id,
+        trimmed,
+        FORMAT_TO_GAME_MODE[format],
+        inviteSlot,
+      );
+      applyLobbySnapshot(res.lobby);
+      emitLobbyUpdated();
+      closeInviteDialog();
+      setToast(`Приглашение отправлено игроку ${res.invite.invitee_username}`);
     } catch (err: unknown) {
       if (err instanceof ApiError && err.status === 404) {
         setInviteError('Аккаунт игрока не найден');
       } else {
-        setInviteError(err instanceof Error ? err.message : 'Не удалось проверить аккаунт игрока');
+        setInviteError(err instanceof Error ? err.message : 'Не удалось отправить приглашение');
       }
     } finally {
       setInviteLoading(false);
     }
   };
 
-  const removeTeammate = (slotIndex: number) => {
-    setTeammateSlots((prev) => ({
-      ...prev,
-      [slotIndex]: {},
-    }));
+  const handleKickMember = async (slotIndex: number) => {
+    const targetUserId = teammateSlots[slotIndex]?.userId;
+    if (!user?.id || !targetUserId || !isCaptain) return;
+    try {
+      const res = await kickLobbyMember(user.id, targetUserId);
+      applyLobbySnapshot(res.lobby);
+      emitLobbyUpdated();
+      setToast('Игрок исключён из лобби');
+    } catch (err: unknown) {
+      setToast(err instanceof Error ? err.message : 'Не удалось исключить игрока');
+    }
   };
 
-  const userCard = (
+  const handleCancelInvite = async (slotIndex: number) => {
+    const inviteId = teammateSlots[slotIndex]?.pendingInvite?.inviteId;
+    if (!user?.id || !inviteId || !isCaptain) return;
+    cancelledInviteIdsRef.current.add(inviteId);
+    try {
+      const res = await cancelLobbyInvite(inviteId, user.id);
+      applyLobbySnapshot(res.lobby);
+      emitLobbyUpdated();
+      setToast('Приглашение отменено');
+    } catch (err: unknown) {
+      cancelledInviteIdsRef.current.delete(inviteId);
+      setToast(err instanceof Error ? err.message : 'Не удалось отменить приглашение');
+    }
+  };
+
+  const handleLeaveLobby = async () => {
+    if (!user?.id) return;
+    leftByMeRef.current = true;
+    try {
+      await leaveLobby(user.id);
+      applyLobbySnapshot(null);
+      emitLobbyUpdated();
+      setToast('Вы покинули лобби');
+    } catch (err: unknown) {
+      leftByMeRef.current = false;
+      setToast(err instanceof Error ? err.message : 'Не удалось покинуть лобби');
+    }
+  };
+
+  const canModifyParty = isCaptain && !searching && !queueRequestPending;
+
+  const captainCard = (
     <Box
       sx={{
         position: 'relative',
@@ -523,20 +880,23 @@ export default function MatchmakingPage() {
       >
         <EmojiEvents sx={{ fontSize: 15, color: '#F59E0B' }} />
         <Typography sx={{ fontSize: 10, fontWeight: 900, color: '#FFFFFF', letterSpacing: '0.06em' }}>
-          {format === '1х1' ? 'ВЫ' : 'КАПИТАН (ВЫ)'}
+          {format === '1х1' ? 'ВЫ' : isCaptain ? 'КАПИТАН (ВЫ)' : 'КАПИТАН'}
         </Typography>
       </Box>
 
       {/* Avatar with level badge */}
       <Box sx={{ position: 'relative', display: 'inline-flex', mt: 1.5, mb: 1.5 }}>
         <PlayerAvatar
-          initials={me.initials}
+          initials={captainPlayer.initials}
           size={70}
           sx={{
-            border: `2.5px solid ${me.level === 10 ? '#EF4444' : colors.primary}`,
+            border: `2.5px solid ${captainPlayer.level === 10 ? '#EF4444' : colors.primary}`,
             borderRadius: '50%',
             fontSize: 22,
-            boxShadow: me.level === 10 ? '0 0 16px rgba(239, 68, 68, 0.5)' : '0 0 14px rgba(255, 85, 0, 0.4)',
+            boxShadow:
+              captainPlayer.level === 10
+                ? '0 0 16px rgba(239, 68, 68, 0.5)'
+                : '0 0 14px rgba(255, 85, 0, 0.4)',
           }}
         />
         <Box
@@ -547,7 +907,7 @@ export default function MatchmakingPage() {
             transform: 'translateX(-50%)',
             px: 0.8,
             py: 0.15,
-            bgcolor: me.level === 10 ? '#EF4444' : colors.primary,
+            bgcolor: captainPlayer.level === 10 ? '#EF4444' : colors.primary,
             color: '#FFFFFF',
             fontSize: 10,
             fontWeight: 900,
@@ -557,20 +917,28 @@ export default function MatchmakingPage() {
             lineHeight: 1.1,
           }}
         >
-          LVL {me.level}
+          LVL {captainPlayer.level}
         </Box>
       </Box>
 
       {/* Nickname & Country */}
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, mb: 0.5 }}>
-        <Typography sx={{ fontSize: 16, fontWeight: 800, color: '#FFFFFF', maxWidth: 140, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {me.name}
-        </Typography>
-        <Verified sx={{ fontSize: 15, color: colors.primary }} />
-      </Box>
+      <Typography
+        sx={{
+          fontSize: 16,
+          fontWeight: 800,
+          color: '#FFFFFF',
+          mb: 0.5,
+          maxWidth: 160,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        {captainPlayer.name}
+      </Typography>
 
       <Typography variant="caption" sx={{ color: colors.textSecondary, mb: 1.5, fontSize: 11 }}>
-        {me.countryCode} · {me.country}
+        {captainPlayer.countryCode} · {captainPlayer.country}
       </Typography>
 
       {/* ELO badge */}
@@ -581,29 +949,28 @@ export default function MatchmakingPage() {
           px: 1.5,
           py: 0.4,
           borderRadius: '4px',
-          mb: 2,
         }}
       >
         <Typography sx={{ fontSize: 12, fontWeight: 800, color: '#FFFFFF' }}>
-          {fmt.format(me.elo)} <span style={{ color: colors.primary }}>ELO</span>
+          {fmt.format(captainPlayer.elo)} <span style={{ color: colors.primary }}>ELO</span>
         </Typography>
       </Box>
-
-      {/* Status */}
-      <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center', color: colors.success, fontSize: 12, fontWeight: 700 }}>
-        <Box sx={{ width: 7, height: 7, borderRadius: '50%', bgcolor: colors.success, boxShadow: '0 0 8px #22C55E' }} />
-        <span>Готов к матчу</span>
-      </Stack>
     </Box>
   );
 
   return (
     <Box sx={{ maxWidth: 1140, mx: 'auto', display: 'flex', flexDirection: 'column', gap: 3.5, pb: 4 }}>
       {/* 1. Format Selector (5x5, 2x2, 1x1) */}
-      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+      <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 1.5 }}>
         <Tooltip
-          title={searching ? 'Нельзя сменить режим во время поиска матча' : ''}
-          disableHoverListener={!searching}
+          title={
+            searching
+              ? 'Нельзя сменить режим во время поиска матча'
+              : !isCaptain
+                ? 'Только капитан лобби может менять режим игры'
+                : ''
+          }
+          disableHoverListener={!searching && isCaptain}
           arrow
         >
           <Box
@@ -620,54 +987,88 @@ export default function MatchmakingPage() {
           >
             {(['5х5', '2х2', '1х1'] as MatchFormat[]).map((fmtOption) => {
               const active = format === fmtOption;
-              const formatLocked = searching || queueRequestPending;
+              const maxAllowed = FORMAT_MAX_PLAYERS[fmtOption];
+              const exceedsLimit = lobbyMemberCount > maxAllowed;
+              const formatLocked = searching || queueRequestPending || !isCaptain;
               return (
-                <Button
+                <Tooltip
                   key={fmtOption}
-                  disabled={formatLocked}
-                  onClick={() => {
-                    if (!formatLocked) setFormat(fmtOption);
-                  }}
-                  sx={{
-                    px: 3.5,
-                    py: 1,
-                    fontSize: 14,
-                    fontWeight: 800,
-                    letterSpacing: '0.04em',
-                    borderRadius: '4px',
-                    bgcolor: active ? colors.primary : 'transparent',
-                    color: active ? '#FFFFFF' : colors.textSecondary,
-                    transition: 'all 0.15s ease-in-out',
-                    boxShadow: active ? '0 2px 10px rgba(255, 85, 0, 0.4)' : 'none',
-                    '&:hover': {
-                      bgcolor: active ? colors.primaryHover : 'rgba(255, 85, 0, 0.08)',
-                      color: '#FFFFFF',
-                    },
-                    '&.Mui-disabled': {
-                      bgcolor: active ? colors.primary : 'transparent',
-                      color: active ? '#FFFFFF' : colors.muted,
-                      opacity: active ? 0.85 : 0.45,
-                      cursor: 'not-allowed',
-                    },
-                  }}
+                  title={
+                    exceedsLimit && !formatLocked
+                      ? `В лобби сейчас ${lobbyMemberCount} ${pluralizePlayers(lobbyMemberCount)} (максимум ${maxAllowed} для ${fmtOption})`
+                      : ''
+                  }
+                  disableHoverListener={!exceedsLimit || formatLocked}
+                  arrow
                 >
-                  {fmtOption}
-                  <Box
-                    component="span"
-                    sx={{
-                      ml: 1,
-                      fontSize: 11,
-                      fontWeight: 600,
-                      opacity: active ? 0.9 : 0.6,
-                    }}
-                  >
-                    {fmtOption === '5х5' ? 'Соревновательный' : fmtOption === '2х2' ? 'Напарники' : 'Дуэль'}
-                  </Box>
-                </Button>
+                  <span>
+                    <Button
+                      disabled={formatLocked}
+                      onClick={() => void handleFormatChange(fmtOption)}
+                      sx={{
+                        px: 3.5,
+                        py: 1,
+                        fontSize: 14,
+                        fontWeight: 800,
+                        letterSpacing: '0.04em',
+                        borderRadius: '4px',
+                        bgcolor: active ? colors.primary : 'transparent',
+                        color: active ? '#FFFFFF' : exceedsLimit ? colors.muted : colors.textSecondary,
+                        opacity: !active && exceedsLimit ? 0.55 : 1,
+                        transition: 'all 0.15s ease-in-out',
+                        boxShadow: active ? '0 2px 10px rgba(255, 85, 0, 0.4)' : 'none',
+                        '&:hover': {
+                          bgcolor: active
+                            ? colors.primaryHover
+                            : exceedsLimit
+                              ? 'rgba(245, 158, 11, 0.1)'
+                              : 'rgba(255, 85, 0, 0.08)',
+                          color: exceedsLimit && !active ? '#F59E0B' : '#FFFFFF',
+                        },
+                        '&.Mui-disabled': {
+                          bgcolor: active ? colors.primary : 'transparent',
+                          color: active ? '#FFFFFF' : colors.muted,
+                          opacity: active ? 0.85 : 0.45,
+                          cursor: 'not-allowed',
+                        },
+                      }}
+                    >
+                      {fmtOption}
+                      <Box
+                        component="span"
+                        sx={{
+                          ml: 1,
+                          fontSize: 11,
+                          fontWeight: 600,
+                          opacity: active ? 0.9 : 0.6,
+                        }}
+                      >
+                        {fmtOption === '5х5' ? 'Соревновательный' : fmtOption === '2х2' ? 'Напарники' : 'Дуэль'}
+                      </Box>
+                    </Button>
+                  </span>
+                </Tooltip>
               );
             })}
           </Box>
         </Tooltip>
+
+        {modeWarning && (
+          <Alert
+            severity="warning"
+            onClose={() => setModeWarning(null)}
+            sx={{
+              maxWidth: 680,
+              width: '100%',
+              bgcolor: 'rgba(245, 158, 11, 0.12)',
+              border: '1px solid rgba(245, 158, 11, 0.4)',
+              color: '#FDE68A',
+              '& .MuiAlert-icon': { color: '#F59E0B' },
+            }}
+          >
+            {modeWarning}
+          </Alert>
+        )}
       </Box>
 
       {/* 2. Level and ELO Progress Banner */}
@@ -756,16 +1157,32 @@ export default function MatchmakingPage() {
 
       {/* 3. Party Cards */}
       <Box sx={{ width: '100%' }}>
-        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 2 }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 2, gap: 2, flexWrap: 'wrap' }}>
           <Typography sx={{ fontSize: 13, fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.06em', color: colors.textSecondary }}>
-            {format === '1х1' ? 'Игрок' : format === '2х2' ? 'Состав команды (2х2)' : 'Лобби команды (5х5)'}
+            {format === '1х1'
+              ? 'Игрок'
+              : `${format === '2х2' ? 'Состав команды (2х2)' : 'Лобби команды (5х5)'} · ${lobbyMemberCount} / ${FORMAT_MAX_PLAYERS[format]}`}
           </Typography>
+
+          {isInParty && (
+            <Button
+              size="small"
+              variant="outlined"
+              color="error"
+              disabled={searching}
+              startIcon={<LogoutOutlined fontSize="small" />}
+              onClick={() => void handleLeaveLobby()}
+              sx={{ fontSize: 12, fontWeight: 700 }}
+            >
+              Покинуть лобби
+            </Button>
+          )}
         </Box>
 
         {format === '1х1' && (
           <Box sx={{ display: 'flex', justifyContent: 'center' }}>
             <Box sx={{ width: '100%', maxWidth: 224 }}>
-              {userCard}
+              {captainCard}
             </Box>
           </Box>
         )}
@@ -773,14 +1190,17 @@ export default function MatchmakingPage() {
         {format === '2х2' && (
           <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'stretch', gap: 2, flexWrap: { xs: 'wrap', sm: 'nowrap' } }}>
             <Box sx={{ width: '100%', maxWidth: 224 }}>
-              {userCard}
+              {captainCard}
             </Box>
             <Box sx={{ width: '100%', maxWidth: 224 }}>
               <TeammateCard
                 slotIndex={3}
                 slot={teammateSlots[3]}
-                onInvite={() => setInviteSlot(3)}
-                onRemove={() => removeTeammate(3)}
+                onInvite={() => handleOpenInvite(3)}
+                onRemove={() => void handleKickMember(3)}
+                onCancelInvite={() => void handleCancelInvite(3)}
+                canInvite={canModifyParty}
+                canRemove={canModifyParty}
                 label="Напарник"
               />
             </Box>
@@ -799,27 +1219,39 @@ export default function MatchmakingPage() {
             <TeammateCard
               slotIndex={0}
               slot={teammateSlots[0]}
-              onInvite={() => setInviteSlot(0)}
-              onRemove={() => removeTeammate(0)}
+              onInvite={() => handleOpenInvite(0)}
+              onRemove={() => void handleKickMember(0)}
+              onCancelInvite={() => void handleCancelInvite(0)}
+              canInvite={canModifyParty}
+              canRemove={canModifyParty}
             />
             <TeammateCard
               slotIndex={1}
               slot={teammateSlots[1]}
-              onInvite={() => setInviteSlot(1)}
-              onRemove={() => removeTeammate(1)}
+              onInvite={() => handleOpenInvite(1)}
+              onRemove={() => void handleKickMember(1)}
+              onCancelInvite={() => void handleCancelInvite(1)}
+              canInvite={canModifyParty}
+              canRemove={canModifyParty}
             />
-            {userCard}
+            {captainCard}
             <TeammateCard
               slotIndex={3}
               slot={teammateSlots[3]}
-              onInvite={() => setInviteSlot(3)}
-              onRemove={() => removeTeammate(3)}
+              onInvite={() => handleOpenInvite(3)}
+              onRemove={() => void handleKickMember(3)}
+              onCancelInvite={() => void handleCancelInvite(3)}
+              canInvite={canModifyParty}
+              canRemove={canModifyParty}
             />
             <TeammateCard
               slotIndex={4}
               slot={teammateSlots[4]}
-              onInvite={() => setInviteSlot(4)}
-              onRemove={() => removeTeammate(4)}
+              onInvite={() => handleOpenInvite(4)}
+              onRemove={() => void handleKickMember(4)}
+              onCancelInvite={() => void handleCancelInvite(4)}
+              canInvite={canModifyParty}
+              canRemove={canModifyParty}
             />
           </Box>
         )}
@@ -828,36 +1260,44 @@ export default function MatchmakingPage() {
       {/* 4. Matchmaking Search & Create Room Buttons */}
       <Box sx={{ textAlign: 'center', py: 1 }}>
         <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, gap: 2, justifyContent: 'center', alignItems: 'center' }}>
-          <Button
-            variant="contained"
-            size="large"
-            startIcon={<Search sx={{ fontSize: 26 }} />}
-            onClick={handleSearchToggle}
-            disabled={queueRequestPending}
-            sx={{
-              minWidth: { xs: '100%', sm: 300 },
-              minHeight: 54,
-              fontSize: 16,
-              fontWeight: 900,
-              letterSpacing: '0.06em',
-              textTransform: 'uppercase',
-              bgcolor: searching ? '#EF4444' : colors.primary,
-              borderRadius: '6px',
-              boxShadow: searching ? '0 6px 24px rgba(239, 68, 68, 0.5)' : '0 6px 24px rgba(255, 85, 0, 0.45)',
-              '&:hover': {
-                bgcolor: searching ? '#DC2626' : colors.primaryHover,
-                boxShadow: searching ? '0 8px 28px rgba(239, 68, 68, 0.6)' : '0 8px 28px rgba(255, 85, 0, 0.55)',
-              },
-            }}
+          <Tooltip
+            title={!isCaptain && !searching ? 'Запустить поиск матча может только капитан лобби' : ''}
+            disableHoverListener={isCaptain || searching}
+            arrow
           >
-            {queueRequestPending
-              ? searching
-                ? 'ВЫХОД ИЗ ОЧЕРЕДИ…'
-                : 'ПОДКЛЮЧЕНИЕ К ОЧЕРЕДИ…'
-              : searching
-                ? `Игроков в очереди: ${queueSize}${requiredPlayers ? ` / ${requiredPlayers}` : ''} · ${mmss(elapsed)} · ОТМЕНА`
-                : 'НАЙТИ МАТЧ'}
-          </Button>
+            <span>
+              <Button
+                variant="contained"
+                size="large"
+                startIcon={<Search sx={{ fontSize: 26 }} />}
+                onClick={handleSearchToggle}
+                disabled={queueRequestPending || (!isCaptain && !searching)}
+                sx={{
+                  minWidth: { xs: '100%', sm: 300 },
+                  minHeight: 54,
+                  fontSize: 16,
+                  fontWeight: 900,
+                  letterSpacing: '0.06em',
+                  textTransform: 'uppercase',
+                  bgcolor: searching ? '#EF4444' : colors.primary,
+                  borderRadius: '6px',
+                  boxShadow: searching ? '0 6px 24px rgba(239, 68, 68, 0.5)' : '0 6px 24px rgba(255, 85, 0, 0.45)',
+                  '&:hover': {
+                    bgcolor: searching ? '#DC2626' : colors.primaryHover,
+                    boxShadow: searching ? '0 8px 28px rgba(239, 68, 68, 0.6)' : '0 8px 28px rgba(255, 85, 0, 0.55)',
+                  },
+                }}
+              >
+                {queueRequestPending
+                  ? searching
+                    ? 'ВЫХОД ИЗ ОЧЕРЕДИ…'
+                    : 'ПОДКЛЮЧЕНИЕ К ОЧЕРЕДИ…'
+                  : searching
+                    ? `Игроков в очереди: ${queueSize}${requiredPlayers ? ` / ${requiredPlayers}` : ''} · ${mmss(elapsed)} · ОТМЕНА`
+                    : 'НАЙТИ МАТЧ'}
+              </Button>
+            </span>
+          </Tooltip>
 
           <Button
             variant="outlined"
@@ -1012,7 +1452,7 @@ export default function MatchmakingPage() {
         fullWidth
         maxWidth="xs"
       >
-        <DialogTitle sx={{ fontWeight: 800, fontSize: 18 }}>Пригласить игрока в пати</DialogTitle>
+        <DialogTitle sx={{ fontWeight: 800, fontSize: 18 }}>Пригласить игрока в лобби</DialogTitle>
         <DialogContent
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
@@ -1022,21 +1462,23 @@ export default function MatchmakingPage() {
           }}
         >
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            Введите ID или никнейм зарегистрированного игрока:
+            Введите никнейм или ID зарегистрированного игрока:
           </Typography>
 
           <Field
-            label="ID или никнейм игрока"
+            label="Никнейм или ID игрока"
             value={customName}
             onChange={(val) => {
               setCustomName(val);
               if (inviteError) setInviteError(null);
             }}
-            placeholder="Например: 2 или Player_2"
+            placeholder="Например: Player_2 или 2"
             error={
               isCustomAlreadyInLobby
                 ? 'Этот игрок уже находится в лобби'
-                : inviteError ?? undefined
+                : isCustomAlreadyInvited
+                  ? 'Приглашение этому игроку уже отправлено'
+                  : inviteError ?? undefined
             }
             autoFocus
           />
@@ -1047,17 +1489,17 @@ export default function MatchmakingPage() {
           </Button>
           <Button
             variant="contained"
-            disabled={!customName.trim() || isCustomAlreadyInLobby || inviteLoading}
+            disabled={!customName.trim() || isCustomAlreadyInLobby || isCustomAlreadyInvited || inviteLoading}
             onClick={() => void handleInviteSubmit()}
           >
-            {inviteLoading ? 'Проверка…' : 'Пригласить'}
+            {inviteLoading ? 'Отправка…' : 'Пригласить'}
           </Button>
         </DialogActions>
       </Dialog>
 
       <Snackbar
         open={toast !== null}
-        autoHideDuration={2500}
+        autoHideDuration={3500}
         onClose={() => setToast(null)}
         message={toast}
         anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}

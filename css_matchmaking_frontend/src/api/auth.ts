@@ -24,5 +24,5 @@ export async function devCreateUser(username: string): Promise<DevCreateUserResp
  * Получить URL для авторизации через Steam
  */
 export function getSteamLoginUrl(): string {
-  return `${API_BASE_URL.replace(/\/+$/, '')}/login`;
+  return `${API_BASE_URL.replace(/\/+$/, '')}/auth/steam/login`;
 }

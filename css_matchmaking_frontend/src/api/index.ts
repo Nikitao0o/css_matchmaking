@@ -1,4 +1,5 @@
 export * from './auth';
+export * from './lobby';
 export * from './matches';
 export * from './notifications';
 export * from './profile';

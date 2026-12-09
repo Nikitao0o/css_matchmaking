@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from database import get_db
-from models import MatchReadyCheck, QueueEntry, ReadyCheckPlayer, User
+from models import MatchReadyCheck, PartyMember, QueueEntry, ReadyCheckPlayer, User
 from matchmaking_queue import (
     ALL_MAPS,
     MAP_GROUPS,
@@ -65,23 +65,41 @@ def join_queue(
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(404, "User not found")
-    if user.current_room_id is not None:
-        raise HTTPException(400, "Already in a room")
-    existing = db.query(QueueEntry).filter(QueueEntry.user_id == user_id).first()
-    if existing:
-        raise HTTPException(400, "Already in queue")
 
-    entry = QueueEntry(
-        user_id=user_id,
-        game_mode=mode,
-        map_group=normalized_group,
-        preferred_maps=normalized_maps,
-        region=region.strip().lower() if region and region.strip() else None,
-        elo_at_queue=user.stats.elo if user.stats else 1000,
-        latency_ms=latency_ms,
-    )
+    # Determine whether user is queuing solo or as part of a party lobby
+    membership = db.query(PartyMember).filter(PartyMember.user_id == user_id).first()
+    party_users = [user]
+    if membership and len(membership.lobby.members) > 1:
+        lobby = membership.lobby
+        if lobby.leader_id != user_id:
+            raise HTTPException(403, "Только капитан лобби может запускать поиск матча")
+        max_party_size = MODE_SIZES[mode] // 2
+        if len(lobby.members) > max_party_size:
+            raise HTTPException(
+                400,
+                f"В лобби слишком много игроков ({len(lobby.members)}) для этого режима (максимум {max_party_size})",
+            )
+        party_users = [m.user for m in lobby.members if m.user is not None]
+
+    for member_user in party_users:
+        if member_user.current_room_id is not None:
+            raise HTTPException(400, "Already in a room")
+        existing = db.query(QueueEntry).filter(QueueEntry.user_id == member_user.id).first()
+        if existing:
+            raise HTTPException(400, "Already in queue")
+
     try:
-        db.add(entry)
+        for member_user in party_users:
+            entry = QueueEntry(
+                user_id=member_user.id,
+                game_mode=mode,
+                map_group=normalized_group,
+                preferred_maps=normalized_maps,
+                region=region.strip().lower() if region and region.strip() else None,
+                elo_at_queue=member_user.stats.elo if member_user.stats else 1000,
+                latency_ms=latency_ms,
+            )
+            db.add(entry)
         db.commit()
     except Exception as exc:
         db.rollback()
@@ -96,14 +114,21 @@ def join_queue(
 
 @router.post("/queue/leave")
 def leave_queue(user_id: int, db: Session = Depends(get_db)):
-    entry = db.query(QueueEntry).filter(QueueEntry.user_id == user_id).first()
-    if not entry:
+    membership = db.query(PartyMember).filter(PartyMember.user_id == user_id).first()
+    target_user_ids = (
+        [m.user_id for m in membership.lobby.members]
+        if membership and len(membership.lobby.members) > 1
+        else [user_id]
+    )
+
+    entries = db.query(QueueEntry).filter(QueueEntry.user_id.in_(target_user_ids)).all()
+    if not entries:
         raise HTTPException(404, "Not in queue")
 
     pending_links = (
         db.query(ReadyCheckPlayer)
         .join(MatchReadyCheck, ReadyCheckPlayer.ready_check_id == MatchReadyCheck.id)
-        .filter(ReadyCheckPlayer.user_id == user_id, MatchReadyCheck.status == "pending")
+        .filter(ReadyCheckPlayer.user_id.in_(target_user_ids), MatchReadyCheck.status == "pending")
         .all()
     )
     for link in pending_links:
@@ -111,7 +136,8 @@ def leave_queue(user_id: int, db: Session = Depends(get_db)):
         link.ready_check.status = "declined"
         link.ready_check.resolved_at = datetime.utcnow()
 
-    db.delete(entry)
+    for entry in entries:
+        db.delete(entry)
     db.commit()
     return {"left": True}
 

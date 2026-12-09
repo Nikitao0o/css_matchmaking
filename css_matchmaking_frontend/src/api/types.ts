@@ -141,3 +141,65 @@ export interface NotificationItem {
   created_at?: string;
   read: boolean;
 }
+
+export interface LobbyMember {
+  user_id: number;
+  username: string;
+  elo: number;
+  matches_played: number;
+  wins: number;
+  losses: number;
+  country?: string | null;
+  avatar_url?: string | null;
+  current_room_id?: number | null;
+  slot_index: number | null;
+  is_leader: boolean;
+}
+
+export interface LobbyInvite {
+  id: number;
+  lobby_id: number;
+  inviter_id: number;
+  inviter_username: string;
+  inviter_elo: number;
+  invitee_id: number;
+  invitee_username: string;
+  invitee_elo: number;
+  invitee_country?: string | null;
+  slot_index: number | null;
+  game_mode: string;
+  member_count: number;
+  max_players: number;
+  status: 'pending' | 'accepted' | 'declined' | 'cancelled' | 'expired';
+  created_at?: string | null;
+  expires_at?: string | null;
+  seconds_left: number;
+}
+
+export interface PartyLobbyData {
+  id: number;
+  leader_id: number;
+  game_mode: string;
+  max_players: number;
+  members: LobbyMember[];
+  pending_invites: LobbyInvite[];
+}
+
+export interface CurrentLobbyResponse {
+  lobby: PartyLobbyData | null;
+  incoming_invites: LobbyInvite[];
+}
+
+export interface LobbyMutationResponse {
+  lobby: PartyLobbyData | null;
+}
+
+export interface LobbyInviteCreateResponse {
+  invite: LobbyInvite;
+  lobby: PartyLobbyData;
+}
+
+export interface LobbyInviteRespondResponse {
+  status: 'accepted' | 'declined';
+  lobby: PartyLobbyData | null;
+}
